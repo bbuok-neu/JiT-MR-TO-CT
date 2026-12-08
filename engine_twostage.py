@@ -180,8 +180,10 @@ def train_one_epoch_stage2(
     log_writer=None,
     args=None,
     scaler=None,
+    forward_fn=None,
 ):
     model.train(True)
+    call_model = forward_fn if forward_fn is not None else model
     metric_logger = misc.MetricLogger(delimiter="  ")
     metric_logger.add_meter("lr", misc.SmoothedValue(window_size=1, fmt="{value:.6f}"))
     header = f"Stage 2 Epoch: [{epoch}]"
@@ -201,7 +203,7 @@ def train_one_epoch_stage2(
         ct_cond = ct_cond.to(device, non_blocking=True)
 
         with _resolve_amp_context(device, args.amp_dtype):
-            loss = model(ct_target, ct_cond)
+            loss = call_model(ct_target, ct_cond)
             loss_scaled = loss / grad_accum
 
         loss_val = loss.item()

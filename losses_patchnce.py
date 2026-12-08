@@ -35,6 +35,19 @@ class ProjectionHead(nn.Module):
     def forward(self, x):
         return F.normalize(self.net(x).float(), dim=1)
 
+    def project_vectors(self, vecs):
+        """Apply exact 1x1 Conv MLP projection via F.linear on sampled vectors (N, C) without cuDNN dynamic-N overhead."""
+        if vecs.numel() == 0:
+            return vecs.float()
+        x = vecs
+        if self.mode == "linear":
+            x = F.linear(x, self.net.weight.squeeze(-1).squeeze(-1), self.net.bias)
+        elif self.mode == "mlp":
+            x = F.linear(x, self.net[0].weight.squeeze(-1).squeeze(-1), self.net[0].bias)
+            x = F.relu(x, inplace=True)
+            x = F.linear(x, self.net[2].weight.squeeze(-1).squeeze(-1), self.net[2].bias)
+        return F.normalize(x.float(), dim=1)
+
 
 class SameSlicePatchNCELoss(nn.Module):
     """PatchNCE with positives at identical coordinates and same-slice negatives."""
@@ -110,6 +123,7 @@ class ForegroundCrossSlicePatchNCELoss(nn.Module):
         num_patches=256,
         min_neg_distance=5,
         min_slice_distance=10,
+        num_same_negatives=1024,
         num_cross_negatives=512,
         symmetric=True,
     ):
@@ -118,89 +132,168 @@ class ForegroundCrossSlicePatchNCELoss(nn.Module):
         self.num_patches = num_patches
         self.min_neg_distance = min_neg_distance
         self.min_slice_distance = min_slice_distance
+        self.num_same_negatives = num_same_negatives
         self.num_cross_negatives = num_cross_negatives
         self.symmetric = symmetric
 
-    def _directional_loss(self, q, k, fg_indices_list, coords, patient_ids, slice_ids):
-        bsz = q.size(0)
-        device = q.device
+    @staticmethod
+    def _sample_subset(idx_tensor, max_count, device):
+        n = idx_tensor.numel()
+        if max_count is None or max_count <= 0 or n <= max_count:
+            return idx_tensor
+        perm = torch.randperm(n, device=device)[:max_count]
+        return idx_tensor[perm]
+
+    def _build_sampling_plan(self, bsz, fg_indices_list, patient_ids, slice_ids, device):
+        """Pre-sample anchor, same-slice negative, and cross-slice negative pixel indices."""
+        anchor_list = []
+        same_list = []
+        cross_specs = []  # per slice b: list of (b_other, pixel_indices)
+        needed_per_slice = [[] for _ in range(bsz)]
+
+        for b in range(bsz):
+            fg_idx = fg_indices_list[b]
+            n_fg = fg_idx.numel()
+            if n_fg < 2:
+                anchor_list.append(None)
+                same_list.append(None)
+                cross_specs.append([])
+                continue
+
+            a_idx = self._sample_subset(fg_idx, self.num_patches, device)
+            s_idx = self._sample_subset(fg_idx, self.num_same_negatives, device)
+            anchor_list.append(a_idx)
+            same_list.append(s_idx)
+            needed_per_slice[b].append(a_idx)
+            needed_per_slice[b].append(s_idx)
+
+            p_b = int(patient_ids[b])
+            z_b = int(slice_ids[b])
+            valid_others = [
+                b_other
+                for b_other in range(bsz)
+                if b_other != b
+                and fg_indices_list[b_other].numel() > 0
+                and ((int(patient_ids[b_other]) != p_b) or (abs(int(slice_ids[b_other]) - z_b) >= self.min_slice_distance))
+            ]
+
+            c_spec = []
+            if valid_others and self.num_cross_negatives > 0:
+                per_other = max(1, (self.num_cross_negatives + len(valid_others) - 1) // len(valid_others))
+                remaining = self.num_cross_negatives
+                for b_other in valid_others:
+                    if remaining <= 0:
+                        break
+                    take = min(per_other, remaining)
+                    c_idx = self._sample_subset(fg_indices_list[b_other], take, device)
+                    c_spec.append((b_other, c_idx))
+                    needed_per_slice[b_other].append(c_idx)
+                    remaining -= c_idx.numel()
+            cross_specs.append(c_spec)
+
+        return anchor_list, same_list, cross_specs, needed_per_slice
+
+    def _gather_and_project(self, q_flat, k_flat, needed_per_slice, projector):
+        """Gather unique sampled pixels per slice and apply ProjectionHead once (50x faster on high-res maps)."""
+        bsz = q_flat.size(0)
+        unique_indices = []
+        q_chunks = []
+        k_chunks = []
+        counts = []
+
+        for b in range(bsz):
+            if needed_per_slice[b]:
+                u_idx = torch.unique(torch.cat(needed_per_slice[b], dim=0), sorted=True)
+                unique_indices.append(u_idx)
+                q_chunks.append(q_flat[b, u_idx])
+                k_chunks.append(k_flat[b, u_idx])
+                counts.append(u_idx.numel())
+            else:
+                unique_indices.append(None)
+                counts.append(0)
+
+        if sum(counts) == 0:
+            return unique_indices, [None] * bsz, [None] * bsz
+
+        q_cat = torch.cat(q_chunks, dim=0)
+        k_cat = torch.cat(k_chunks, dim=0)
+        if projector is not None:
+            qk_proj = projector.project_vectors(torch.cat([q_cat, k_cat], dim=0))
+            n_tot = q_cat.size(0)
+            q_proj_cat, k_proj_cat = qk_proj[:n_tot], qk_proj[n_tot:]
+        else:
+            q_proj_cat, k_proj_cat = q_cat.float(), k_cat.float()
+
+        q_proj_list, k_proj_list = [], []
+        offset = 0
+        for cnt in counts:
+            if cnt > 0:
+                q_proj_list.append(q_proj_cat[offset : offset + cnt])
+                k_proj_list.append(k_proj_cat[offset : offset + cnt])
+                offset += cnt
+            else:
+                q_proj_list.append(None)
+                k_proj_list.append(None)
+        return unique_indices, q_proj_list, k_proj_list
+
+    def _directional_loss_projected(
+        self, q_proj_list, k_proj_list, unique_indices, anchor_list, same_list, cross_specs, coords
+    ):
+        bsz = len(q_proj_list)
+        device = coords.device
         losses = []
         pos_sims = []
         same_neg_sims = []
         cross_neg_sims = []
 
         for b in range(bsz):
-            fg_idx = fg_indices_list[b]
-            n_fg = fg_idx.numel()
-            if n_fg < 2:
+            a_idx = anchor_list[b]
+            s_idx = same_list[b]
+            if a_idx is None or s_idx is None or unique_indices[b] is None:
                 continue
 
-            sample_count = min(self.num_patches, n_fg)
-            if sample_count < n_fg:
-                perm = torch.randperm(n_fg, device=device)[:sample_count]
-                anchor_pos_in_fg = perm
-                anchor_idx = fg_idx[perm]
-            else:
-                anchor_pos_in_fg = torch.arange(n_fg, device=device)
-                anchor_idx = fg_idx
+            u_b = unique_indices[b]
+            a_local = torch.searchsorted(u_b, a_idx)
+            s_local = torch.searchsorted(u_b, s_idx)
 
-            q_anchor = q[b, anchor_idx]        # (P, C)
-            k_fg = k[b, fg_idx]                # (N_fg, C)
-            k_pos = k[b, anchor_idx]           # (P, C)
+            q_anchor = q_proj_list[b][a_local]  # (P, D)
+            k_pos = k_proj_list[b][a_local]     # (P, D)
+            k_same = k_proj_list[b][s_local]    # (M_s, D)
 
             pos_sim = torch.sum(q_anchor * k_pos, dim=1, keepdim=True)  # (P, 1)
             pos_logits = pos_sim / self.temperature
 
-            # Same-slice foreground negatives masked by 2D Euclidean distance
-            anchor_coords = coords[anchor_idx]  # (P, 2)
-            fg_coords = coords[fg_idx]          # (N_fg, 2)
-            same_dist = torch.cdist(anchor_coords, fg_coords, p=2)  # (P, N_fg)
+            # Same-slice foreground negatives masked by 2D Euclidean distance (>= min_neg_distance)
+            same_dist = torch.cdist(coords[a_idx], coords[s_idx], p=2)  # (P, M_s)
             same_mask = same_dist >= float(self.min_neg_distance)
-            same_mask[torch.arange(sample_count, device=device), anchor_pos_in_fg] = False
-
-            same_sim = q_anchor @ k_fg.t()      # (P, N_fg)
+            same_sim = q_anchor @ k_same.t()                            # (P, M_s)
             same_logits = (same_sim / self.temperature).masked_fill(~same_mask, float("-inf"))
 
-            # Cross-slice foreground negatives: different patient OR same patient with |dz| >= min_slice_distance
-            cross_pool = []
-            p_b = int(patient_ids[b])
-            z_b = int(slice_ids[b])
-            for b_other in range(bsz):
-                if b_other == b:
-                    continue
-                p_o = int(patient_ids[b_other])
-                z_o = int(slice_ids[b_other])
-                if (p_o != p_b) or (abs(z_o - z_b) >= self.min_slice_distance):
-                    other_fg = fg_indices_list[b_other]
-                    if other_fg.numel() > 0:
-                        cross_pool.append(k[b_other, other_fg])
-
-            if cross_pool and self.num_cross_negatives > 0:
-                k_cross_all = torch.cat(cross_pool, dim=0)  # (N_cross_total, C)
-                if k_cross_all.size(0) > self.num_cross_negatives:
-                    c_perm = torch.randperm(k_cross_all.size(0), device=device)[:self.num_cross_negatives]
-                    k_cross = k_cross_all[c_perm]
-                else:
-                    k_cross = k_cross_all
-                cross_sim = q_anchor @ k_cross.t()          # (P, M_cross)
+            c_spec = cross_specs[b]
+            if c_spec:
+                k_cross_parts = [
+                    k_proj_list[b_other][torch.searchsorted(unique_indices[b_other], c_idx)]
+                    for b_other, c_idx in c_spec
+                ]
+                k_cross = torch.cat(k_cross_parts, dim=0)               # (M_c, D)
+                cross_sim = q_anchor @ k_cross.t()                      # (P, M_c)
                 cross_logits = cross_sim / self.temperature
                 logits = torch.cat([pos_logits, same_logits, cross_logits], dim=1)
                 cross_neg_sims.append(cross_sim.detach().mean())
             else:
                 logits = torch.cat([pos_logits, same_logits], dim=1)
 
-            targets = torch.zeros(sample_count, dtype=torch.long, device=device)
+            targets = torch.zeros(a_idx.numel(), dtype=torch.long, device=device)
             losses.append(F.cross_entropy(logits, targets))
 
             pos_sims.append(pos_sim.detach().mean())
             if same_mask.any():
                 same_neg_sims.append(same_sim.detach()[same_mask].mean())
 
+        zero = coords.new_tensor(0.0)
         if not losses:
-            zero = q.new_tensor(0.0)
             return zero, {"pos_sim": zero, "same_neg_sim": zero, "cross_neg_sim": zero}
 
-        zero = q.new_tensor(0.0)
         stats = {
             "pos_sim": torch.stack(pos_sims).mean() if pos_sims else zero,
             "same_neg_sim": torch.stack(same_neg_sims).mean() if same_neg_sims else zero,
@@ -208,7 +301,16 @@ class ForegroundCrossSlicePatchNCELoss(nn.Module):
         }
         return torch.stack(losses).mean(), stats
 
-    def forward(self, feat_q, feat_k, fg_mask=None, patient_ids=None, slice_ids=None, return_stats=False):
+    def forward(
+        self,
+        feat_q,
+        feat_k,
+        fg_mask=None,
+        patient_ids=None,
+        slice_ids=None,
+        projector=None,
+        return_stats=False,
+    ):
         if feat_q.shape != feat_k.shape:
             raise ValueError(f"PatchNCE feature shape mismatch: {feat_q.shape} vs {feat_k.shape}")
 
@@ -221,8 +323,8 @@ class ForegroundCrossSlicePatchNCELoss(nn.Module):
                 return zero, {"pos_sim": zero, "same_neg_sim": zero, "cross_neg_sim": zero}
             return zero
 
-        q = feat_q.flatten(2).transpose(1, 2)  # (B, HW, C)
-        k = feat_k.flatten(2).transpose(1, 2)  # (B, HW, C)
+        q_flat = feat_q.flatten(2).transpose(1, 2)  # (B, HW, C)
+        k_flat = feat_k.flatten(2).transpose(1, 2)  # (B, HW, C)
 
         # Downsample foreground mask to feature map spatial size
         if fg_mask is not None:
@@ -255,9 +357,20 @@ class ForegroundCrossSlicePatchNCELoss(nn.Module):
         )
         coords = torch.stack([coords_y.reshape(-1), coords_x.reshape(-1)], dim=1).float()
 
-        loss_qk, stats_qk = self._directional_loss(q, k, fg_indices_list, coords, patient_ids, slice_ids)
+        anchor_list, same_list, cross_specs, needed_per_slice = self._build_sampling_plan(
+            bsz, fg_indices_list, patient_ids, slice_ids, device
+        )
+        unique_indices, q_proj_list, k_proj_list = self._gather_and_project(
+            q_flat, k_flat, needed_per_slice, projector
+        )
+
+        loss_qk, stats_qk = self._directional_loss_projected(
+            q_proj_list, k_proj_list, unique_indices, anchor_list, same_list, cross_specs, coords
+        )
         if self.symmetric:
-            loss_kq, stats_kq = self._directional_loss(k, q, fg_indices_list, coords, patient_ids, slice_ids)
+            loss_kq, stats_kq = self._directional_loss_projected(
+                k_proj_list, q_proj_list, unique_indices, anchor_list, same_list, cross_specs, coords
+            )
             loss = 0.5 * (loss_qk + loss_kq)
             stats = {key: 0.5 * (stats_qk[key] + stats_kq[key]) for key in stats_qk}
         else:

@@ -105,16 +105,37 @@ class VolumeAwareBatchSampler(Sampler[List[int]]):
         all_indices = list(range(len(self.patient_ids)))
         rng.shuffle(all_indices)
 
-        # Build pairs (idx, distant_same_patient_idx) so each pair occupies 2 slots in a batch
+        # Build disjoint distant same-patient pairs so 1 epoch covers ~1x dataset (instead of 2x)
+        # while guaranteeing every slice in every batch has a distant same-patient negative partner.
         if self.batch_size >= 2:
-            pairs_per_batch = self.batch_size // 2
-            batch: List[int] = []
+            target_pairs = (len(all_indices) + 1) // 2
+            visited = set()
+            pairs: List[Tuple[int, int]] = []
             for idx in all_indices:
-                partners = self.distant_partners[idx]
-                if partners:
-                    partner = rng.choice(partners)
+                if idx in visited:
+                    continue
+                unvisited_partners = [j for j in self.distant_partners[idx] if j not in visited]
+                if unvisited_partners:
+                    partner = rng.choice(unvisited_partners)
+                elif self.distant_partners[idx]:
+                    partner = rng.choice(self.distant_partners[idx])
                 else:
                     partner = rng.choice(all_indices)
+                visited.add(idx)
+                visited.add(partner)
+                pairs.append((idx, partner))
+                if len(pairs) >= target_pairs:
+                    break
+
+            while len(pairs) < target_pairs:
+                idx = rng.choice(all_indices)
+                partners = self.distant_partners[idx]
+                partner = rng.choice(partners) if partners else rng.choice(all_indices)
+                pairs.append((idx, partner))
+
+            rng.shuffle(pairs)
+            batch: List[int] = []
+            for idx, partner in pairs:
                 batch.append(idx)
                 batch.append(partner)
                 if len(batch) >= self.batch_size:
@@ -127,7 +148,10 @@ class VolumeAwareBatchSampler(Sampler[List[int]]):
                 yield [idx]
 
     def __len__(self):
-        total = len(self.patient_ids) * (2 if self.batch_size >= 2 else 1)
+        if self.batch_size >= 2:
+            total = ((len(self.patient_ids) + 1) // 2) * 2
+        else:
+            total = len(self.patient_ids)
         if self.drop_last:
             return total // self.batch_size
         return (total + self.batch_size - 1) // self.batch_size

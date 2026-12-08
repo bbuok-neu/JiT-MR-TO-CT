@@ -81,21 +81,20 @@ class DNS2D(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
-        xf = x.float()
-        bsz, ch, h, w = xf.shape
+        bsz, ch, h, w = x.shape
         g = self.num_groups
         c_per_g = ch // g
 
         pad = 2
-        x_pad = F.pad(xf, (pad, pad, pad, pad), mode="reflect")
-        x_grp = xf.view(bsz, g, c_per_g, h, w)
+        x_pad = F.pad(x, (pad, pad, pad, pad), mode="reflect")
+        x_grp = x.view(bsz, g, c_per_g, h, w)
 
         dists = []
         for dy, dx in self._OFFSETS:
             y0 = pad + dy
             x0 = pad + dx
             shifted = x_pad[:, :, y0 : y0 + h, x0 : x0 + w].view(bsz, g, c_per_g, h, w)
-            diff_sq = (x_grp - shifted).pow(2).mean(dim=2)
+            diff_sq = (x_grp - shifted).pow(2).mean(dim=2, dtype=torch.float32)
             dists.append(diff_sq)
 
         dist_stack = torch.stack(dists, dim=2)

@@ -72,9 +72,11 @@ class Stage1ContrastiveModel(nn.Module):
             num_patches=int(getattr(args, "patchnce_num_patches", 256)),
             min_neg_distance=int(getattr(args, "patchnce_min_neg_distance", 5)),
             min_slice_distance=int(getattr(args, "min_slice_distance", 10)),
+            num_same_negatives=int(getattr(args, "patchnce_same_negatives", 1024)),
             num_cross_negatives=int(getattr(args, "patchnce_cross_negatives", 512)),
             symmetric=True,
         )
+        self._extract_fn = self.structural_encoder.extract_features
 
         self.slice_projector = None
         self.slice_nce_loss = None
@@ -105,17 +107,22 @@ class Stage1ContrastiveModel(nn.Module):
         )
 
     def forward(self, view1, view2, fg_mask, patient_ids, slice_ids):
-        _, _, feats1 = self.structural_encoder.extract_features(view1)
-        _, _, feats2 = self.structural_encoder.extract_features(view2)
+        extract = self._extract_fn if self.training else self.structural_encoder.extract_features
+        _, _, feats1 = extract(view1)
+        _, _, feats2 = extract(view2)
 
         losses = []
         stats = {}
         pos_sims, same_sims, cross_sims = [], [], []
         for layer_name in self.patchnce_layers:
-            z1 = self.projectors[layer_name](feats1[layer_name])
-            z2 = self.projectors[layer_name](feats2[layer_name])
             layer_loss, layer_stats = self.patchnce_loss(
-                z1, z2, fg_mask=fg_mask, patient_ids=patient_ids, slice_ids=slice_ids, return_stats=True
+                feats1[layer_name],
+                feats2[layer_name],
+                fg_mask=fg_mask,
+                patient_ids=patient_ids,
+                slice_ids=slice_ids,
+                projector=self.projectors[layer_name],
+                return_stats=True,
             )
             losses.append(layer_loss)
             stats[f"loss_{layer_name}"] = layer_loss.detach()

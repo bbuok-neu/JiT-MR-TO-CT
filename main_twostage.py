@@ -70,7 +70,7 @@ def get_args_parser():
     parser.add_argument("--encoder_channels", type=int, nargs="+", default=[64, 128, 256, 512])
     parser.add_argument("--encoder_num_res_blocks", type=int, nargs="+", default=[2, 2, 2, 2])
     parser.add_argument("--attention_levels", type=int, nargs="+", default=[0, 0, 1, 1])
-    parser.add_argument("--num_head_channels", type=int, nargs="+", default=[64, 128, 256, 512])
+    parser.add_argument("--num_head_channels", type=int, nargs="+", default=[64, 64, 64, 64])
     parser.add_argument("--disable_instance_norm", action="store_true",
                         help="Ablation: disable InstanceNorm2d inductive bias in StructuralEncoder")
     parser.add_argument("--disable_dns", action="store_true",
@@ -100,6 +100,8 @@ def get_args_parser():
                         help="Minimum 2D Euclidean distance on feature map for same-slice negatives")
     parser.add_argument("--min_slice_distance", default=10, type=int,
                         help="Minimum slice index gap |z - z'| for same-patient cross-slice negatives")
+    parser.add_argument("--patchnce_same_negatives", default=1024, type=int,
+                        help="Max number of same-slice foreground negatives sampled per slice")
     parser.add_argument("--patchnce_cross_negatives", default=512, type=int,
                         help="Number of cross-slice foreground negative features sampled per anchor batch")
     parser.add_argument("--slice_nce_weight", default=0.1, type=float,
@@ -121,6 +123,8 @@ def get_args_parser():
     parser.add_argument("--weight_decay", default=1e-4, type=float)
     parser.add_argument("--grad_clip", default=1.0, type=float)
     parser.add_argument("--amp_dtype", default="bf16", choices=["bf16", "fp16", "fp32"])
+    parser.add_argument("--compile", action="store_true",
+                        help="Use torch.compile for faster GPU training (keeps checkpoint keys unprefixed)")
 
     parser.add_argument("--ema_decay1", default=0.9999, type=float)
     parser.add_argument("--ema_decay2", default=0.9996, type=float)
@@ -201,6 +205,8 @@ def main(args):
     if device.type == "cuda":
         torch.cuda.manual_seed_all(args.seed)
         cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     os.makedirs(args.output_dir, exist_ok=True)
     log_writer = SummaryWriter(log_dir=args.output_dir)
@@ -295,6 +301,15 @@ def main(args):
             evaluate_stage2(model, test_loader, device, args, start_epoch, log_writer, save_images=True)
         return
 
+    stage2_forward_fn = None
+    if args.compile and device.type == "cuda":
+        if args.stage == "stage1":
+            print("Enabling torch.compile on Stage 1 StructuralControlNet.extract_features ...")
+            model._extract_fn = torch.compile(model.structural_encoder.extract_features)
+        else:
+            print("Enabling torch.compile on Stage 2 forward pass ...")
+            stage2_forward_fn = torch.compile(model)
+
     print(f"Training from epoch {start_epoch} to {args.epochs}")
     t0 = time.time()
 
@@ -331,7 +346,15 @@ def main(args):
                     print(f"Saved new Stage 1 best checkpoint (val_loss={best_metric:.4f})")
         else:
             train_one_epoch_stage2(
-                model, train_loader, optimizer, device, epoch, log_writer, args, scaler=scaler
+                model,
+                train_loader,
+                optimizer,
+                device,
+                epoch,
+                log_writer,
+                args,
+                scaler=scaler,
+                forward_fn=stage2_forward_fn,
             )
             if epoch % args.save_last_freq == 0 or epoch + 1 == args.epochs:
                 save_checkpoint_atomic(
