@@ -38,7 +38,13 @@ def train_one_epoch_controlnet(model, model_without_ddp, data_loader, optimizer,
     if log_writer is not None:
         print('log_dir: {}'.format(log_writer.log_dir))
 
-    for data_iter_step, (ct, mind_features) in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
+    for data_iter_step, batch in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
+        if len(batch) == 3:
+            ct, mind_features, mind_features_view2 = batch
+        else:
+            ct, mind_features = batch
+            mind_features_view2 = None
+
         # Per iteration lr scheduler
         lr_sched.adjust_learning_rate(optimizer, data_iter_step / len(data_loader) + epoch, args)
 
@@ -46,11 +52,20 @@ def train_one_epoch_controlnet(model, model_without_ddp, data_loader, optimizer,
         ct = ct.to(device, non_blocking=True)
         if mind_features is not None:
             mind_features = mind_features.to(device, non_blocking=True)
+        if mind_features_view2 is not None:
+            mind_features_view2 = mind_features_view2.to(device, non_blocking=True)
 
         # Device-agnostic autocast
         device_type = 'cuda' if device.type == 'cuda' else 'cpu'
         with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16):
-            loss = model(ct, mind_features)
+            loss_output = model(ct, mind_features, mind_features_view2)
+
+        loss_stats = {}
+        if isinstance(loss_output, dict):
+            loss = loss_output['loss']
+            loss_stats = {k: v for k, v in loss_output.items() if k != 'loss'}
+        else:
+            loss = loss_output
 
         loss_value = loss.item()
         if not math.isfinite(loss_value):
@@ -68,6 +83,10 @@ def train_one_epoch_controlnet(model, model_without_ddp, data_loader, optimizer,
         model_without_ddp.update_ema()
 
         metric_logger.update(loss=loss_value)
+        for stat_name, stat_value in loss_stats.items():
+            if torch.is_tensor(stat_value):
+                stat_value = stat_value.item()
+            metric_logger.update(**{stat_name: stat_value})
         lr = optimizer.param_groups[0]["lr"]
         metric_logger.update(lr=lr)
 
@@ -77,6 +96,10 @@ def train_one_epoch_controlnet(model, model_without_ddp, data_loader, optimizer,
             epoch_1000x = int((data_iter_step / len(data_loader) + epoch) * 1000)
             if data_iter_step % args.log_freq == 0:
                 log_writer.add_scalar('train_loss', loss_value_reduce, epoch_1000x)
+                for stat_name, stat_value in loss_stats.items():
+                    if torch.is_tensor(stat_value):
+                        stat_value = stat_value.item()
+                    log_writer.add_scalar(f'train/{stat_name}', stat_value, epoch_1000x)
                 log_writer.add_scalar('lr', lr, epoch_1000x)
 
 

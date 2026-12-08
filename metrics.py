@@ -94,9 +94,14 @@ def _create_window(window_size, num_channels):
     return window
 
 
+def calculate_mae(img1, img2):
+    """Calculate Mean Absolute Error (MAE) between two image tensors."""
+    return torch.mean(torch.abs(img1 - img2)).item()
+
+
 def evaluate_metrics(pred_ct, true_ct, denormalize_fn=None):
     """
-    Evaluate PSNR and SSIM metrics for predicted and true CT images
+    Evaluate PSNR, SSIM, and MAE metrics for predicted and true CT images
     
     Args:
         pred_ct: Predicted CT image tensor (N, 1, H, W)
@@ -104,7 +109,7 @@ def evaluate_metrics(pred_ct, true_ct, denormalize_fn=None):
         denormalize_fn: Optional function to denormalize images before computing metrics
     
     Returns:
-        Dictionary with 'psnr' and 'ssim' values
+        Dictionary with 'psnr', 'ssim', and 'mae' values
     """
     # Denormalize if needed
     if denormalize_fn is not None:
@@ -118,10 +123,12 @@ def evaluate_metrics(pred_ct, true_ct, denormalize_fn=None):
     # Calculate metrics
     psnr = calculate_psnr(pred_ct, true_ct, max_val=1.0)
     ssim = calculate_ssim(pred_ct, true_ct, max_val=1.0)
+    mae = calculate_mae(pred_ct, true_ct)
     
     return {
         'psnr': psnr,
-        'ssim': ssim
+        'ssim': ssim,
+        'mae': mae,
     }
 
 
@@ -135,17 +142,20 @@ class MetricTracker:
     def reset(self):
         self.psnr_sum = 0.0
         self.ssim_sum = 0.0
+        self.mae_sum = 0.0
         self.count = 0
     
-    def update(self, psnr, ssim, batch_size=1):
+    def update(self, psnr, ssim, batch_size=1, mae=0.0):
         self.psnr_sum += psnr * batch_size
         self.ssim_sum += ssim * batch_size
+        self.mae_sum += mae * batch_size
         self.count += batch_size
     
     def get_average(self):
         if self.count == 0:
-            return {'psnr': 0.0, 'ssim': 0.0}
+            return {'psnr': 0.0, 'ssim': 0.0, 'mae': 0.0}
         return {
             'psnr': self.psnr_sum / self.count,
-            'ssim': self.ssim_sum / self.count
+            'ssim': self.ssim_sum / self.count,
+            'mae': self.mae_sum / self.count,
         }

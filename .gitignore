@@ -25,10 +25,14 @@ Thumbs.db
 
 # Output directories
 output_dir/
+output_*/
+preview_aug/
 ssd/
+.ipynb_checkpoints/
 
 # Checkpoints
 *.pth
+*.pth.tmp
 *.ckpt
 
 # Logs

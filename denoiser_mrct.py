@@ -9,7 +9,7 @@ Prediction: vθ = (xθ - zt)/(1-t), where input is concat(zt, mind_features)
 """
 import torch
 import torch.nn as nn
-from generative.networks.nets import DiffusionModelUNet
+from monai.networks.nets import DiffusionModelUNet
 
 from mind import get_mind_channels
 
@@ -37,10 +37,10 @@ class Denoiser_MRCT(nn.Module):
             in_channels=in_channels,  # zt (1ch) + MIND features
             out_channels=1,  # predicted CT
             num_res_blocks=(2, 2, 2, 2),  # MONAI expects tuple/list, one value per level
-            num_channels=(64, 128, 256, 512),
+            channels=(64, 128, 256, 512),
             attention_levels=(False, False, True, True),
             norm_num_groups=32,
-            num_head_channels=(64, 128, 256, 512),  # Typically matching num_channels (MONAI best practice)
+            num_head_channels=(64, 128, 256, 512),  # Typically matching channels (MONAI best practice)
             with_conditioning=False,  # We use concatenation, not cross-attention conditioning
             resblock_updown=True,  # Include updown sampling in residual blocks
         )

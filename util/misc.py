@@ -279,7 +279,10 @@ def save_model(args, model_without_ddp, optimizer, epoch, epoch_name=None):
     to_save['model_ema1'] = ema_state_dict1
     to_save['model_ema2'] = ema_state_dict2
 
-    save_on_master(to_save, checkpoint_path)
+    if is_main_process():
+        tmp_path = checkpoint_path.with_suffix(checkpoint_path.suffix + '.tmp')
+        torch.save(to_save, tmp_path)
+        os.replace(tmp_path, checkpoint_path)
 
 
 def all_reduce_mean(x):

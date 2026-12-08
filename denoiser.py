@@ -1,6 +1,6 @@
 import torch
 import torch.nn as nn
-from generative.networks.nets import DiffusionModelUNet
+from monai.networks.nets import DiffusionModelUNet
 
 
 class Denoiser(nn.Module):
@@ -23,10 +23,10 @@ class Denoiser(nn.Module):
             in_channels=self.target_channels + self.condition_channels,  # noisy target + condition
             out_channels=self.target_channels,  # predicted target
             num_res_blocks=(2, 2, 2, 2),  # MONAI expects tuple/list, one value per level
-            num_channels=(64, 128, 256, 512),
+            channels=(64, 128, 256, 512),
             attention_levels=(False, False, True, True),
             norm_num_groups=32,
-            num_head_channels=(64, 128, 256, 512),  # MONAI expects tuple/list, typically matching num_channels
+            num_head_channels=(64, 128, 256, 512),  # MONAI expects tuple/list, typically matching channels
             with_conditioning=False,  # We use concatenation, not cross-attention conditioning
             resblock_updown=True,  # Include updown sampling in residual blocks
         )

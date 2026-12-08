@@ -125,6 +125,41 @@ def get_args_parser():
     parser.add_argument('--solarize_mode_a_prob', type=float, default=0.5,
                         help='Probability of solarize Mode A (invert) vs Mode B (zero)')
 
+    parser.add_argument('--disable_perturbation', action='store_true',
+                        help='Disable CT intensity perturbation for MIND computation')
+    parser.add_argument('--save_augmented_dir', type=str, default='',
+                        help='Optional directory to save augmented CT previews for visual inspection')
+    parser.add_argument('--save_augmented_limit', type=int, default=0,
+                        help='Maximum number of training slices whose augmented CT previews are saved')
+
+    # PatchNCE contrastive ControlNet supervision
+    parser.add_argument('--enable_patchnce', action='store_true',
+                        help='Enable same-slice PatchNCE on selected ControlNet feature levels')
+    parser.add_argument('--patchnce_weight', type=float, default=0.05,
+                        help='Weight for PatchNCE loss added to flow matching loss')
+    parser.add_argument('--patchnce_layers', nargs='+', default=['down0', 'down1', 'down2'],
+                        help='ControlNet feature levels for PatchNCE: down0 down1 down2 down3 mid')
+    parser.add_argument('--patchnce_dim', type=int, default=128,
+                        help='Projection embedding dimension for PatchNCE')
+    parser.add_argument('--patchnce_projection', type=str, default='mlp', choices=['linear', 'mlp', 'identity'],
+                        help='Projection head applied to ControlNet features before PatchNCE')
+    parser.add_argument('--patchnce_temperature', type=float, default=0.07,
+                        help='InfoNCE temperature')
+    parser.add_argument('--patchnce_num_patches', type=int, default=256,
+                        help='Number of anchor patches sampled per slice per feature level')
+    parser.add_argument('--patchnce_min_neg_distance', type=int, default=5,
+                        help='Minimum feature-map distance for valid same-slice negatives')
+
+    # Default MONAI UNet/ControlNet shape. Exposed so layer choices remain explicit.
+    parser.add_argument('--controlnet_channels', type=int, nargs='+', default=[64, 128, 256, 512],
+                        help='MONAI UNet/ControlNet channels per down level')
+    parser.add_argument('--controlnet_num_res_blocks', type=int, nargs='+', default=[2, 2, 2, 2],
+                        help='Number of residual blocks per ControlNet level')
+    parser.add_argument('--controlnet_attention_levels', type=int, nargs='+', default=[0, 0, 1, 1],
+                        help='Attention levels as 0/1 flags per ControlNet level')
+    parser.add_argument('--controlnet_num_head_channels', type=int, nargs='+', default=[64, 128, 256, 512],
+                        help='Attention head channels per ControlNet level')
+
     # Checkpointing
     parser.add_argument('--output_dir', default='./output_controlnet')
     parser.add_argument('--resume', default='')
@@ -147,6 +182,11 @@ def main(args):
     print("Arguments:\n{}".format(args).replace(', ', ',\n'))
 
     device = torch.device(args.device)
+
+    args.controlnet_channels = tuple(args.controlnet_channels)
+    args.controlnet_num_res_blocks = tuple(args.controlnet_num_res_blocks)
+    args.controlnet_attention_levels = tuple(bool(x) for x in args.controlnet_attention_levels)
+    args.controlnet_num_head_channels = tuple(args.controlnet_num_head_channels)
 
     # Set seeds
     seed = args.seed + misc.get_rank()
@@ -187,13 +227,16 @@ def main(args):
         # Stage
         stage=args.stage,
         # Perturbation
-        enable_perturbation=args.enable_perturbation,
+        enable_perturbation=(args.enable_perturbation and not args.disable_perturbation),
         invert_prob=args.invert_prob,
         gamma_prob=args.gamma_prob,
         gamma_range=tuple(args.gamma_range),
         solarize_prob=args.solarize_prob,
         solarize_threshold_range=tuple(args.solarize_threshold),
-        solarize_mode_a_prob=args.solarize_mode_a_prob
+        solarize_mode_a_prob=args.solarize_mode_a_prob,
+        enable_patchnce=args.enable_patchnce,
+        save_augmented_dir=args.save_augmented_dir,
+        save_augmented_limit=args.save_augmented_limit
     )
 
     print(f"Training batches: {len(train_loader)}")
@@ -247,32 +290,50 @@ def main(args):
     print(f"Optimizer with {len(param_groups)} parameter group(s), {len(trainable_params)} total trainable tensors")
 
     # Resume or initialize EMA
-    checkpoint_path = os.path.join(args.resume, "checkpoint-last.pth") if args.resume else None
+    if args.resume:
+        checkpoint_path = args.resume if os.path.isfile(args.resume) else os.path.join(args.resume, "checkpoint-last.pth")
+    else:
+        checkpoint_path = None
+
     if checkpoint_path and os.path.exists(checkpoint_path):
         print(f"Loading checkpoint from: {checkpoint_path}")
-        checkpoint = torch.load(checkpoint_path, map_location='cpu')
-        
-        # Load model state
-        model_without_ddp.load_state_dict(checkpoint['model'])
-        
+        checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+
+        # Load model state (ignore training-only PatchNCE projectors during evaluate_only if disabled)
+        model_state = checkpoint['model']
+        if args.evaluate_only and not model_without_ddp.enable_patchnce:
+            model_state = {k: v for k, v in model_state.items() if not k.startswith('patchnce_projectors.')}
+        model_without_ddp.load_state_dict(model_state)
+
         # Load EMA
-        if 'model_ema1' in checkpoint:
+        if 'model_ema1' in checkpoint and 'model_ema2' in checkpoint:
             ema_state_dict1 = checkpoint['model_ema1']
             ema_state_dict2 = checkpoint['model_ema2']
-            model_without_ddp.ema_params1 = [ema_state_dict1[name].to(device) 
-                                             for name, p in model_without_ddp.named_parameters() 
-                                             if p.requires_grad]
-            model_without_ddp.ema_params2 = [ema_state_dict2[name].to(device) 
-                                             for name, p in model_without_ddp.named_parameters() 
-                                             if p.requires_grad]
-        
-        if 'optimizer' in checkpoint:
+            model_without_ddp.ema_params1 = [
+                ema_state_dict1[name].detach().clone().to(device)
+                for name, p in model_without_ddp.named_parameters()
+                if p.requires_grad
+            ]
+            model_without_ddp.ema_params2 = [
+                ema_state_dict2[name].detach().clone().to(device)
+                for name, p in model_without_ddp.named_parameters()
+                if p.requires_grad
+            ]
+        else:
+            model_without_ddp.ema_params1 = copy.deepcopy(trainable_params)
+            model_without_ddp.ema_params2 = copy.deepcopy(trainable_params)
+
+        if 'optimizer' in checkpoint and not args.evaluate_only:
             optimizer.load_state_dict(checkpoint['optimizer'])
             args.start_epoch = checkpoint.get('epoch', 0) + 1
             print(f"Resuming from epoch {args.start_epoch}")
-        
+        elif 'epoch' in checkpoint:
+            args.start_epoch = checkpoint['epoch']
+
         del checkpoint
     else:
+        if args.evaluate_only and args.resume:
+            raise FileNotFoundError(f"Checkpoint not found for evaluation: {checkpoint_path}")
         # Initialize EMA with trainable parameters
         model_without_ddp.ema_params1 = copy.deepcopy(trainable_params)
         model_without_ddp.ema_params2 = copy.deepcopy(trainable_params)
