@@ -138,6 +138,8 @@ def get_args_parser():
     parser.add_argument("--num_sampling_steps", default=50, type=int)
     parser.add_argument("--online_eval", action="store_true")
     parser.add_argument("--eval_freq", default=20, type=int)
+    parser.add_argument("--skip_epoch0_eval", action="store_true",
+                        help="Skip evaluation at epoch 0 (saves ~15 min on random weights during ablations)")
     parser.add_argument("--evaluate_only", action="store_true")
 
     # Checkpointing & Runtime
@@ -368,7 +370,11 @@ def main(args):
                     f"checkpoint-{epoch}.pth",
                     build_checkpoint_payload("stage2", model, optimizer, epoch, args, best_metric),
                 )
-            if args.online_eval and (epoch % max(1, args.eval_freq) == 0 or epoch + 1 == args.epochs):
+            do_s2_eval = args.online_eval and (
+                (epoch % max(1, args.eval_freq) == 0 and not (args.skip_epoch0_eval and epoch == 0))
+                or epoch + 1 == args.epochs
+            )
+            if do_s2_eval:
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
                 eval_res = evaluate_stage2(model, test_loader, device, args, epoch, log_writer, save_images=True)
