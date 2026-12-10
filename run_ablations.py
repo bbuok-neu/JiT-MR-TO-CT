@@ -83,6 +83,22 @@ def build_ablation_specs(full_stage1_ckpt: str):
             "stage2_extra": [],
         },
         {
+            "name": "A5a_no_cross_neg",
+            "desc": "w/o Cross-Slice PatchNCE Negatives Only (Keep Global SliceInfoNCE=0.1)",
+            "run_stage1": True,
+            "stage1_extra": ["--patchnce_cross_negatives", "0", "--slice_nce_weight", "0.1"],
+            "stage2_encoder_ckpt": "FROM_STAGE1",
+            "stage2_extra": [],
+        },
+        {
+            "name": "A5b_no_slicence",
+            "desc": "w/o Global SliceInfoNCE Only (Keep Cross-Slice Negatives=512)",
+            "run_stage1": True,
+            "stage1_extra": ["--patchnce_cross_negatives", "512", "--slice_nce_weight", "0.0"],
+            "stage2_encoder_ckpt": "FROM_STAGE1",
+            "stage2_extra": [],
+        },
+        {
             "name": "A6_no_time_film",
             "desc": "w/o Timestep FiLM Gating in Stage 2 Injection Bridge",
             "run_stage1": False,
@@ -224,7 +240,8 @@ def main():
     os.makedirs(args.abl_root, exist_ok=True)
     specs = build_ablation_specs(args.full_stage1_ckpt)
     if args.only:
-        specs = [s for s in specs if s["name"] in args.only]
+        smap = {s["name"]: s for s in specs}
+        specs = [smap[n] for n in args.only if n in smap]
 
     print(f"=== Ablation Queue Started ({len(specs)} experiments, {args.epochs} epochs each) ===", flush=True)
     write_ablation_markdown(args.abl_root, specs)
