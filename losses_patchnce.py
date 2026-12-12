@@ -126,7 +126,7 @@ class ForegroundCrossSlicePatchNCELoss(nn.Module):
         num_same_negatives=1024,
         num_cross_negatives=512,
         symmetric=True,
-        neg_radius_norm=0.0,
+        cross_radius_norm=0.0,
         unified_height_filter=False,
     ):
         super().__init__()
@@ -137,10 +137,11 @@ class ForegroundCrossSlicePatchNCELoss(nn.Module):
         self.num_same_negatives = num_same_negatives
         self.num_cross_negatives = num_cross_negatives
         self.symmetric = symmetric
-        # neg_radius_norm > 0: unified plane exclusion in normalized image coordinates
-        # ((y+0.5)/H, (x+0.5)/W) applied to BOTH same-slice and cross-slice negatives.
-        # 0 keeps legacy behavior (grid-unit min_neg_distance on same-slice only).
-        self.neg_radius_norm = float(neg_radius_norm)
+        # cross_radius_norm > 0: plane exclusion for CROSS-slice / CROSS-patient negatives in normalized
+        # image coordinates ((y+0.5)/H, (x+0.5)/W), so one radius covers the same physical region of the
+        # original image on every layer. Same-slice negatives keep the legacy grid-unit min_neg_distance.
+        # 0 keeps legacy behavior (no plane exclusion on cross-slice negatives).
+        self.cross_radius_norm = float(cross_radius_norm)
         # unified_height_filter: cross-slice negatives require |dz| >= min_slice_distance for
         # same-patient AND different-patient slices (use with normalized slice heights).
         self.unified_height_filter = bool(unified_height_filter)
@@ -255,7 +256,7 @@ class ForegroundCrossSlicePatchNCELoss(nn.Module):
         return unique_indices, q_proj_list, k_proj_list
 
     def _directional_loss_projected(
-        self, q_proj_list, k_proj_list, unique_indices, anchor_list, same_list, cross_specs, coords
+        self, q_proj_list, k_proj_list, unique_indices, anchor_list, same_list, cross_specs, coords, coords_norm
     ):
         bsz = len(q_proj_list)
         device = coords.device
@@ -282,9 +283,8 @@ class ForegroundCrossSlicePatchNCELoss(nn.Module):
             pos_logits = pos_sim / self.temperature
 
             # Same-slice foreground negatives masked by 2D Euclidean distance (>= min_neg_distance)
-            neg_thr = self.neg_radius_norm if self.neg_radius_norm > 0 else float(self.min_neg_distance)
             same_dist = torch.cdist(coords[a_idx], coords[s_idx], p=2)  # (P, M_s)
-            same_mask = same_dist >= neg_thr
+            same_mask = same_dist >= float(self.min_neg_distance)
             same_sim = q_anchor @ k_same.t()                            # (P, M_s)
             same_logits = (same_sim / self.temperature).masked_fill(~same_mask, float("-inf"))
 
@@ -297,11 +297,11 @@ class ForegroundCrossSlicePatchNCELoss(nn.Module):
                 k_cross = torch.cat(k_cross_parts, dim=0)               # (M_c, D)
                 cross_sim = q_anchor @ k_cross.t()                      # (P, M_c)
                 cross_logits = cross_sim / self.temperature
-                if self.neg_radius_norm > 0:
-                    # Same plane exclusion for cross-slice / cross-patient negatives
+                if self.cross_radius_norm > 0:
+                    # Plane exclusion for cross-slice / cross-patient negatives (normalized coordinates)
                     c_idx_all = torch.cat([c_idx for _, c_idx in c_spec], dim=0)
-                    cross_dist = torch.cdist(coords[a_idx], coords[c_idx_all], p=2)  # (P, M_c)
-                    cross_mask = cross_dist >= self.neg_radius_norm
+                    cross_dist = torch.cdist(coords_norm[a_idx], coords_norm[c_idx_all], p=2)  # (P, M_c)
+                    cross_mask = cross_dist >= self.cross_radius_norm
                     cross_logits = cross_logits.masked_fill(~cross_mask, float("-inf"))
                     if cross_mask.any():
                         cross_neg_sims.append(cross_sim.detach()[cross_mask].mean())
@@ -384,12 +384,10 @@ class ForegroundCrossSlicePatchNCELoss(nn.Module):
             indexing="ij",
         )
         coords = torch.stack([coords_y.reshape(-1), coords_x.reshape(-1)], dim=1).float()
-        if self.neg_radius_norm > 0:
-            # Map every feature map (256/128/64) back to the same normalized image frame so one
-            # radius excludes the same physical region of the ORIGINAL image on every layer.
-            coords = torch.stack(
-                [(coords[:, 0] + 0.5) / float(height), (coords[:, 1] + 0.5) / float(width)], dim=1
-            )
+        # Normalized frame: every feature map (256/128/64) maps back to the same image region
+        coords_norm = torch.stack(
+            [(coords[:, 0] + 0.5) / float(height), (coords[:, 1] + 0.5) / float(width)], dim=1
+        )
 
         anchor_list, same_list, cross_specs, needed_per_slice = self._build_sampling_plan(
             bsz, fg_indices_list, patient_ids, slice_ids, device
@@ -399,11 +397,11 @@ class ForegroundCrossSlicePatchNCELoss(nn.Module):
         )
 
         loss_qk, stats_qk = self._directional_loss_projected(
-            q_proj_list, k_proj_list, unique_indices, anchor_list, same_list, cross_specs, coords
+            q_proj_list, k_proj_list, unique_indices, anchor_list, same_list, cross_specs, coords, coords_norm
         )
         if self.symmetric:
             loss_kq, stats_kq = self._directional_loss_projected(
-                k_proj_list, q_proj_list, unique_indices, anchor_list, same_list, cross_specs, coords
+                k_proj_list, q_proj_list, unique_indices, anchor_list, same_list, cross_specs, coords, coords_norm
             )
             loss = 0.5 * (loss_qk + loss_kq)
             stats = {key: 0.5 * (stats_qk[key] + stats_kq[key]) for key in stats_qk}

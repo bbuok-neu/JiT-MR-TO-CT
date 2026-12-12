@@ -98,10 +98,10 @@ def get_args_parser():
     parser.add_argument("--patchnce_num_patches", default=256, type=int)
     parser.add_argument("--patchnce_min_neg_distance", default=5, type=int,
                         help="Minimum 2D Euclidean distance on feature map for same-slice negatives")
-    parser.add_argument("--patchnce_neg_radius_norm", default=0.0, type=float,
-                        help="If > 0: unified plane exclusion radius in normalized image coordinates, applied to "
-                             "same-slice AND cross-slice/cross-patient negatives on every PatchNCE layer "
-                             "(overrides grid-unit --patchnce_min_neg_distance)")
+    parser.add_argument("--patchnce_cross_radius_norm", default=0.0, type=float,
+                        help="If > 0: plane exclusion radius (normalized image coordinates) for cross-slice / "
+                             "cross-patient negatives on every PatchNCE layer. Same-slice negatives keep the "
+                             "grid-unit --patchnce_min_neg_distance")
     parser.add_argument("--slice_height_norm", action="store_true",
                         help="Use per-patient normalized axial height z_norm in [0,1] as slice id; "
                              "--min_slice_distance is then a fraction of the scan range (e.g. 0.25)")

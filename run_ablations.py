@@ -100,23 +100,11 @@ def build_ablation_specs(full_stage1_ckpt: str):
         },
         {
             "name": "A5c_unified_filtered_cross_neg",
-            "desc": "Unified 3D-filtered cross-slice/patient PatchNCE (norm. height >= 0.25 for all cross pairs + norm. plane radius 0.10 on same/cross negatives), no SliceInfoNCE",
+            "desc": "A5 + filtered cross-slice/patient PatchNCE negatives (norm. height >= 0.25 for all cross pairs + norm. plane radius 0.10); same-slice rule and no-SliceInfoNCE unchanged vs A5",
             "run_stage1": True,
             "stage1_extra": [
                 "--patchnce_cross_negatives", "512", "--slice_nce_weight", "0.0",
-                "--patchnce_neg_radius_norm", "0.10", "--slice_height_norm",
-                "--unified_height_filter", "--min_slice_distance", "0.25",
-            ],
-            "stage2_encoder_ckpt": "FROM_STAGE1",
-            "stage2_extra": [],
-        },
-        {
-            "name": "A5d_unified_same_only",
-            "desc": "Same-slice only PatchNCE with the unified normalized plane radius 0.10 (matched baseline for A5c; no cross negatives, no SliceInfoNCE)",
-            "run_stage1": True,
-            "stage1_extra": [
-                "--patchnce_cross_negatives", "0", "--slice_nce_weight", "0.0",
-                "--patchnce_neg_radius_norm", "0.10", "--slice_height_norm",
+                "--patchnce_cross_radius_norm", "0.10", "--slice_height_norm",
                 "--unified_height_filter", "--min_slice_distance", "0.25",
             ],
             "stage2_encoder_ckpt": "FROM_STAGE1",

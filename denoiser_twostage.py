@@ -75,7 +75,7 @@ class Stage1ContrastiveModel(nn.Module):
             num_same_negatives=int(getattr(args, "patchnce_same_negatives", 1024)),
             num_cross_negatives=int(getattr(args, "patchnce_cross_negatives", 512)),
             symmetric=True,
-            neg_radius_norm=float(getattr(args, "patchnce_neg_radius_norm", 0.0)),
+            cross_radius_norm=float(getattr(args, "patchnce_cross_radius_norm", 0.0)),
             unified_height_filter=bool(getattr(args, "unified_height_filter", False)),
         )
         self._extract_fn = self.structural_encoder.extract_features
@@ -106,7 +106,7 @@ class Stage1ContrastiveModel(nn.Module):
             f"[Stage 1] PatchNCE layers={self.patchnce_layers}, projectors={proj_m:.2f}M | "
             f"SliceInfoNCE weight={self.slice_nce_weight} (proj={slice_m:.2f}M) | "
             f"min_neg_dist={self.patchnce_loss.min_neg_distance}, "
-            f"neg_radius_norm={self.patchnce_loss.neg_radius_norm}, "
+            f"cross_radius_norm={self.patchnce_loss.cross_radius_norm}, "
             f"min_slice_dist={self.patchnce_loss.min_slice_distance}, "
             f"unified_height_filter={self.patchnce_loss.unified_height_filter}"
         )
