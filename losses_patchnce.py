@@ -126,6 +126,8 @@ class ForegroundCrossSlicePatchNCELoss(nn.Module):
         num_same_negatives=1024,
         num_cross_negatives=512,
         symmetric=True,
+        neg_radius_norm=0.0,
+        unified_height_filter=False,
     ):
         super().__init__()
         self.temperature = temperature
@@ -135,6 +137,13 @@ class ForegroundCrossSlicePatchNCELoss(nn.Module):
         self.num_same_negatives = num_same_negatives
         self.num_cross_negatives = num_cross_negatives
         self.symmetric = symmetric
+        # neg_radius_norm > 0: unified plane exclusion in normalized image coordinates
+        # ((y+0.5)/H, (x+0.5)/W) applied to BOTH same-slice and cross-slice negatives.
+        # 0 keeps legacy behavior (grid-unit min_neg_distance on same-slice only).
+        self.neg_radius_norm = float(neg_radius_norm)
+        # unified_height_filter: cross-slice negatives require |dz| >= min_slice_distance for
+        # same-patient AND different-patient slices (use with normalized slice heights).
+        self.unified_height_filter = bool(unified_height_filter)
 
     @staticmethod
     def _sample_subset(idx_tensor, max_count, device):
@@ -168,14 +177,23 @@ class ForegroundCrossSlicePatchNCELoss(nn.Module):
             needed_per_slice[b].append(s_idx)
 
             p_b = int(patient_ids[b])
-            z_b = int(slice_ids[b])
-            valid_others = [
-                b_other
-                for b_other in range(bsz)
-                if b_other != b
-                and fg_indices_list[b_other].numel() > 0
-                and ((int(patient_ids[b_other]) != p_b) or (abs(int(slice_ids[b_other]) - z_b) >= self.min_slice_distance))
-            ]
+            z_b = float(slice_ids[b])
+            if self.unified_height_filter:
+                valid_others = [
+                    b_other
+                    for b_other in range(bsz)
+                    if b_other != b
+                    and fg_indices_list[b_other].numel() > 0
+                    and (abs(float(slice_ids[b_other]) - z_b) >= self.min_slice_distance)
+                ]
+            else:
+                valid_others = [
+                    b_other
+                    for b_other in range(bsz)
+                    if b_other != b
+                    and fg_indices_list[b_other].numel() > 0
+                    and ((int(patient_ids[b_other]) != p_b) or (abs(float(slice_ids[b_other]) - z_b) >= self.min_slice_distance))
+                ]
 
             c_spec = []
             if valid_others and self.num_cross_negatives > 0:
@@ -264,8 +282,9 @@ class ForegroundCrossSlicePatchNCELoss(nn.Module):
             pos_logits = pos_sim / self.temperature
 
             # Same-slice foreground negatives masked by 2D Euclidean distance (>= min_neg_distance)
+            neg_thr = self.neg_radius_norm if self.neg_radius_norm > 0 else float(self.min_neg_distance)
             same_dist = torch.cdist(coords[a_idx], coords[s_idx], p=2)  # (P, M_s)
-            same_mask = same_dist >= float(self.min_neg_distance)
+            same_mask = same_dist >= neg_thr
             same_sim = q_anchor @ k_same.t()                            # (P, M_s)
             same_logits = (same_sim / self.temperature).masked_fill(~same_mask, float("-inf"))
 
@@ -278,8 +297,17 @@ class ForegroundCrossSlicePatchNCELoss(nn.Module):
                 k_cross = torch.cat(k_cross_parts, dim=0)               # (M_c, D)
                 cross_sim = q_anchor @ k_cross.t()                      # (P, M_c)
                 cross_logits = cross_sim / self.temperature
+                if self.neg_radius_norm > 0:
+                    # Same plane exclusion for cross-slice / cross-patient negatives
+                    c_idx_all = torch.cat([c_idx for _, c_idx in c_spec], dim=0)
+                    cross_dist = torch.cdist(coords[a_idx], coords[c_idx_all], p=2)  # (P, M_c)
+                    cross_mask = cross_dist >= self.neg_radius_norm
+                    cross_logits = cross_logits.masked_fill(~cross_mask, float("-inf"))
+                    if cross_mask.any():
+                        cross_neg_sims.append(cross_sim.detach()[cross_mask].mean())
+                else:
+                    cross_neg_sims.append(cross_sim.detach().mean())
                 logits = torch.cat([pos_logits, same_logits, cross_logits], dim=1)
-                cross_neg_sims.append(cross_sim.detach().mean())
             else:
                 logits = torch.cat([pos_logits, same_logits], dim=1)
 
@@ -356,6 +384,12 @@ class ForegroundCrossSlicePatchNCELoss(nn.Module):
             indexing="ij",
         )
         coords = torch.stack([coords_y.reshape(-1), coords_x.reshape(-1)], dim=1).float()
+        if self.neg_radius_norm > 0:
+            # Map every feature map (256/128/64) back to the same normalized image frame so one
+            # radius excludes the same physical region of the ORIGINAL image on every layer.
+            coords = torch.stack(
+                [(coords[:, 0] + 0.5) / float(height), (coords[:, 1] + 0.5) / float(width)], dim=1
+            )
 
         anchor_list, same_list, cross_specs, needed_per_slice = self._build_sampling_plan(
             bsz, fg_indices_list, patient_ids, slice_ids, device
@@ -426,10 +460,11 @@ class SliceInfoNCELoss(nn.Module):
         Nearby slices from the same patient (|dz| < min_slice_distance) are masked out as false negatives.
     """
 
-    def __init__(self, temperature=0.1, min_slice_distance=10):
+    def __init__(self, temperature=0.1, min_slice_distance=10, unified_height_filter=False):
         super().__init__()
         self.temperature = temperature
         self.min_slice_distance = min_slice_distance
+        self.unified_height_filter = bool(unified_height_filter)
 
     def forward(self, z1, z2, patient_ids=None, slice_ids=None, return_stats=False):
         bsz = z1.size(0)
@@ -448,16 +483,16 @@ class SliceInfoNCELoss(nn.Module):
             p_tensor = torch.tensor(patient_ids, device=device, dtype=torch.long)
 
         if slice_ids is None:
-            z_tensor = torch.zeros(bsz, device=device, dtype=torch.long)
+            z_tensor = torch.zeros(bsz, device=device, dtype=torch.float32)
         elif torch.is_tensor(slice_ids):
-            z_tensor = slice_ids.to(device=device, dtype=torch.long)
+            z_tensor = slice_ids.to(device=device, dtype=torch.float32)
         else:
-            z_tensor = torch.tensor(slice_ids, device=device, dtype=torch.long)
+            z_tensor = torch.tensor(slice_ids, device=device, dtype=torch.float32)
 
         # Build (B, B) validity mask for cross-slice negatives
         diff_patient = p_tensor.unsqueeze(1) != p_tensor.unsqueeze(0)
         far_slice = (z_tensor.unsqueeze(1) - z_tensor.unsqueeze(0)).abs() >= self.min_slice_distance
-        valid_pair = diff_patient | far_slice
+        valid_pair = far_slice if self.unified_height_filter else (diff_patient | far_slice)
         valid_pair.fill_diagonal_(False)
 
         # Combine both views -> (2B, D), positives are (i, i+B) and (i+B, i)

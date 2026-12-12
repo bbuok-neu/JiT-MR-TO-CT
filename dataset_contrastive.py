@@ -70,9 +70,9 @@ class VolumeAwareBatchSampler(Sampler[List[int]]):
     def __init__(
         self,
         patient_ids: List[int],
-        slice_ids: List[int],
+        slice_ids: List[float],
         batch_size: int,
-        min_slice_distance: int = 10,
+        min_slice_distance: float = 10,
         drop_last: bool = True,
         seed: int = 0,
     ):
@@ -227,6 +227,18 @@ class ContrastiveCTDataset(Dataset):
             self.patient_ids.append(patient_name_to_id[pname])
             self.slice_ids.append(sidx)
 
+        # Per-patient normalized axial height z_norm = (z - z_min) / (z_max - z_min) in [0, 1].
+        # All volumes are scanned in the same inferior->superior direction.
+        z_min, z_max = {}, {}
+        for pid, z in zip(self.patient_ids, self.slice_ids):
+            z_min[pid] = min(z, z_min.get(pid, z))
+            z_max[pid] = max(z, z_max.get(pid, z))
+        self.slice_norm: List[float] = [
+            (z - z_min[pid]) / float(max(1, z_max[pid] - z_min[pid]))
+            for pid, z in zip(self.patient_ids, self.slice_ids)
+        ]
+        self.normalize_slice_ids = False  # set True to emit z_norm (float) instead of raw slice index
+
         self.bezier_aug = PiecewiseBezierAugmentation(
             num_segments_range=num_segments_range,
             min_knot_contrast=min_knot_contrast,
@@ -274,7 +286,11 @@ class ContrastiveCTDataset(Dataset):
                 torch.from_numpy(view2).unsqueeze(0).float(),
                 torch.from_numpy(body_mask.astype(np.float32)).unsqueeze(0),
                 torch.tensor(self.patient_ids[idx], dtype=torch.long),
-                torch.tensor(self.slice_ids[idx], dtype=torch.long),
+                (
+                    torch.tensor(self.slice_norm[idx], dtype=torch.float32)
+                    if self.normalize_slice_ids
+                    else torch.tensor(self.slice_ids[idx], dtype=torch.long)
+                ),
             )
 
         # Stage 2
@@ -314,7 +330,8 @@ def get_twostage_dataloaders(
     img_size: int = 256,
     ct_mean: float = 0.5,
     ct_std: float = 0.5,
-    min_slice_distance: int = 10,
+    min_slice_distance: float = 10,
+    normalize_slice_ids: bool = False,
     num_segments_range: Tuple[int, int] = (2, 4),
     min_knot_contrast: float = 0.28,
     bias_field_prob: float = 0.60,
@@ -349,11 +366,12 @@ def get_twostage_dataloaders(
     )
 
     pin_memory = torch.cuda.is_available()
+    train_dataset.normalize_slice_ids = bool(normalize_slice_ids) and stage == "stage1"
 
     if stage == "stage1":
         batch_sampler = VolumeAwareBatchSampler(
             patient_ids=train_dataset.patient_ids,
-            slice_ids=train_dataset.slice_ids,
+            slice_ids=train_dataset.slice_norm if normalize_slice_ids else train_dataset.slice_ids,
             batch_size=batch_size,
             min_slice_distance=min_slice_distance,
             drop_last=True,
@@ -385,14 +403,33 @@ def get_twostage_dataloaders(
                 max_rotation_deg=0.0,
                 scale_range=(1.0, 1.0),
             )
-            test_loader = DataLoader(
-                test_dataset,
-                batch_size=batch_size,
-                shuffle=False,
-                num_workers=num_workers,
-                pin_memory=pin_memory,
-                drop_last=False,
-            )
+            if normalize_slice_ids:
+                # Sequential validation batches hold ~16 neighbouring slices (|dz_norm| < 0.25) and would
+                # silently have zero cross-slice negatives; use fixed-seed height-aware batches instead.
+                test_dataset.normalize_slice_ids = True
+                val_sampler = VolumeAwareBatchSampler(
+                    patient_ids=test_dataset.patient_ids,
+                    slice_ids=test_dataset.slice_norm,
+                    batch_size=batch_size,
+                    min_slice_distance=min_slice_distance,
+                    drop_last=False,
+                    seed=1234,
+                )
+                test_loader = DataLoader(
+                    test_dataset,
+                    batch_sampler=val_sampler,
+                    num_workers=num_workers,
+                    pin_memory=pin_memory,
+                )
+            else:
+                test_loader = DataLoader(
+                    test_dataset,
+                    batch_size=batch_size,
+                    shuffle=False,
+                    num_workers=num_workers,
+                    pin_memory=pin_memory,
+                    drop_last=False,
+                )
         return train_loader, test_loader
 
     # Stage 2

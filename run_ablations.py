@@ -99,6 +99,30 @@ def build_ablation_specs(full_stage1_ckpt: str):
             "stage2_extra": [],
         },
         {
+            "name": "A5c_unified_filtered_cross_neg",
+            "desc": "Unified 3D-filtered cross-slice/patient PatchNCE (norm. height >= 0.25 for all cross pairs + norm. plane radius 0.10 on same/cross negatives), no SliceInfoNCE",
+            "run_stage1": True,
+            "stage1_extra": [
+                "--patchnce_cross_negatives", "512", "--slice_nce_weight", "0.0",
+                "--patchnce_neg_radius_norm", "0.10", "--slice_height_norm",
+                "--unified_height_filter", "--min_slice_distance", "0.25",
+            ],
+            "stage2_encoder_ckpt": "FROM_STAGE1",
+            "stage2_extra": [],
+        },
+        {
+            "name": "A5d_unified_same_only",
+            "desc": "Same-slice only PatchNCE with the unified normalized plane radius 0.10 (matched baseline for A5c; no cross negatives, no SliceInfoNCE)",
+            "run_stage1": True,
+            "stage1_extra": [
+                "--patchnce_cross_negatives", "0", "--slice_nce_weight", "0.0",
+                "--patchnce_neg_radius_norm", "0.10", "--slice_height_norm",
+                "--unified_height_filter", "--min_slice_distance", "0.25",
+            ],
+            "stage2_encoder_ckpt": "FROM_STAGE1",
+            "stage2_extra": [],
+        },
+        {
             "name": "A6_no_time_film",
             "desc": "w/o Timestep FiLM Gating in Stage 2 Injection Bridge",
             "run_stage1": False,

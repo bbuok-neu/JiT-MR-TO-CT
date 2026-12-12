@@ -71,10 +71,12 @@ class Stage1ContrastiveModel(nn.Module):
             temperature=float(getattr(args, "patchnce_temperature", 0.07)),
             num_patches=int(getattr(args, "patchnce_num_patches", 256)),
             min_neg_distance=int(getattr(args, "patchnce_min_neg_distance", 5)),
-            min_slice_distance=int(getattr(args, "min_slice_distance", 10)),
+            min_slice_distance=float(getattr(args, "min_slice_distance", 10)),
             num_same_negatives=int(getattr(args, "patchnce_same_negatives", 1024)),
             num_cross_negatives=int(getattr(args, "patchnce_cross_negatives", 512)),
             symmetric=True,
+            neg_radius_norm=float(getattr(args, "patchnce_neg_radius_norm", 0.0)),
+            unified_height_filter=bool(getattr(args, "unified_height_filter", False)),
         )
         self._extract_fn = self.structural_encoder.extract_features
 
@@ -87,7 +89,8 @@ class Stage1ContrastiveModel(nn.Module):
             )
             self.slice_nce_loss = SliceInfoNCELoss(
                 temperature=float(getattr(args, "slice_nce_temperature", 0.1)),
-                min_slice_distance=int(getattr(args, "min_slice_distance", 10)),
+                min_slice_distance=float(getattr(args, "min_slice_distance", 10)),
+                unified_height_filter=bool(getattr(args, "unified_height_filter", False)),
             )
 
         backbone_m = sum(p.numel() for p in self.structural_encoder.backbone_parameters()) / 1e6
@@ -103,7 +106,9 @@ class Stage1ContrastiveModel(nn.Module):
             f"[Stage 1] PatchNCE layers={self.patchnce_layers}, projectors={proj_m:.2f}M | "
             f"SliceInfoNCE weight={self.slice_nce_weight} (proj={slice_m:.2f}M) | "
             f"min_neg_dist={self.patchnce_loss.min_neg_distance}, "
-            f"min_slice_dist={self.patchnce_loss.min_slice_distance}"
+            f"neg_radius_norm={self.patchnce_loss.neg_radius_norm}, "
+            f"min_slice_dist={self.patchnce_loss.min_slice_distance}, "
+            f"unified_height_filter={self.patchnce_loss.unified_height_filter}"
         )
 
     def forward(self, view1, view2, fg_mask, patient_ids, slice_ids):

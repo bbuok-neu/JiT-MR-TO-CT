@@ -98,7 +98,17 @@ def get_args_parser():
     parser.add_argument("--patchnce_num_patches", default=256, type=int)
     parser.add_argument("--patchnce_min_neg_distance", default=5, type=int,
                         help="Minimum 2D Euclidean distance on feature map for same-slice negatives")
-    parser.add_argument("--min_slice_distance", default=10, type=int,
+    parser.add_argument("--patchnce_neg_radius_norm", default=0.0, type=float,
+                        help="If > 0: unified plane exclusion radius in normalized image coordinates, applied to "
+                             "same-slice AND cross-slice/cross-patient negatives on every PatchNCE layer "
+                             "(overrides grid-unit --patchnce_min_neg_distance)")
+    parser.add_argument("--slice_height_norm", action="store_true",
+                        help="Use per-patient normalized axial height z_norm in [0,1] as slice id; "
+                             "--min_slice_distance is then a fraction of the scan range (e.g. 0.25)")
+    parser.add_argument("--unified_height_filter", action="store_true",
+                        help="Apply the same |dz| >= min_slice_distance filter to same-patient AND cross-patient "
+                             "cross-slice negatives (and SliceInfoNCE) instead of only same-patient")
+    parser.add_argument("--min_slice_distance", default=10, type=float,
                         help="Minimum slice index gap |z - z'| for same-patient cross-slice negatives")
     parser.add_argument("--patchnce_same_negatives", default=1024, type=int,
                         help="Max number of same-slice foreground negatives sampled per slice")
@@ -222,6 +232,7 @@ def main(args):
         ct_mean=args.ct_mean,
         ct_std=args.ct_std,
         min_slice_distance=args.min_slice_distance,
+        normalize_slice_ids=args.slice_height_norm,
         num_segments_range=(args.bezier_min_segments, args.bezier_max_segments),
         min_knot_contrast=args.bezier_min_contrast,
         bias_field_prob=args.bias_field_prob,
